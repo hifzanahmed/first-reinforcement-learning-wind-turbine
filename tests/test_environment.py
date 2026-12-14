@@ -1,9 +1,17 @@
 import csv
 import math
+import random
 import tempfile
 import unittest
 from pathlib import Path
 
+from turbine_rl.bem import (
+    BEMControlAction,
+    BEMWindEnvironment,
+    TurbineSpec,
+    WindCondition,
+    power_coefficient,
+)
 from turbine_rl.environment import ControlAction, CsvWindEnvironment
 
 
@@ -144,6 +152,124 @@ class CsvWindEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(whole.samples), 4)
         self.assertEqual([item.wind_speed for item in training.samples], [1.0, 2.0])
         self.assertEqual([item.wind_speed for item in validation.samples], [3.0, 4.0])
+
+
+class BEMRewardTests(unittest.TestCase):
+    """Reward of Soler et al. (2024), Sec. 2.2.3, on the BEM environment."""
+
+    @staticmethod
+    def action(rotor_delta: float, yaw_delta: float, pitch_delta: float) -> int:
+        # Resolve a named control combination to the environment's action ID.
+        return BEMWindEnvironment.ACTIONS.index(
+            BEMControlAction(rotor_delta, yaw_delta, pitch_delta)
+        )
+
+    @staticmethod
+    def steady_environment(
+        wind_speed: float, steps: int, spec: TurbineSpec = TurbineSpec()
+    ) -> BEMWindEnvironment:
+        # Build an environment with constant, aligned wind.
+        return BEMWindEnvironment(
+            wind_profile=[WindCondition(wind_speed, 0.0)] * steps, spec=spec
+        )
+
+    def test_normal_step_reward_is_cp_over_nominal_cp(self) -> None:
+        # An allowed action is scored by aerodynamic Cp before generator losses.
+        environment = self.steady_environment(8.0, 5)
+        environment.reset()
+        spec = environment.spec
+        aerodynamic = environment.model.calculate(
+            8.0, spec.min_rotor_speed_rad_s, 3.0, 0.0
+        )
+        expected = (
+            power_coefficient(spec, aerodynamic.power_w, 8.0)
+            / environment.nominal_power_coefficient
+        )
+
+        observation, reward, _ = environment.step(self.action(0.1, 0.0, 1.0))
+
+        self.assertAlmostEqual(observation[4], 3.0 / spec.max_pitch_deg)
+        self.assertAlmostEqual(reward, expected)
+        self.assertGreater(reward, 0.0)
+        self.assertLess(reward, 1.0)
+        self.assertGreater(environment.episode_energy_j, 0.0)
+
+    def test_forbidden_rotor_setpoint_is_revoked_and_penalized(self) -> None:
+        # Raising the setpoint past the rotor-speed limit costs -2 and changes no control.
+        environment = self.steady_environment(8.0, 10)
+        environment.reset()
+        increase = self.action(0.1, 0.0, 0.0)
+        for _ in range(6):
+            previous, reward, _ = environment.step(increase)
+            self.assertNotEqual(reward, BEMWindEnvironment.FORBIDDEN_ACTION_REWARD)
+        energy_before = environment.episode_energy_j
+
+        observation, reward, done = environment.step(increase)
+
+        self.assertEqual(reward, -2.0)
+        self.assertFalse(done)
+        # Controlled state (pitch, yaw heading, rotor-speed setpoint) is unchanged.
+        self.assertEqual(observation[4:7], previous[4:7])
+        # The time step still runs with the previous controls, so energy keeps accruing.
+        self.assertGreater(environment.episode_energy_j, energy_before)
+
+    def test_forbidden_tip_speed_ratio_is_revoked_and_penalized(self) -> None:
+        # Lowering the setpoint below TSR 3 is forbidden even though it is a legal speed.
+        environment = self.steady_environment(20.0, 10)
+        observation = environment.reset()
+        decrease = self.action(-0.1, 0.0, 0.0)
+        rewards = []
+        for _ in range(6):
+            previous = observation
+            observation, reward, _ = environment.step(decrease)
+            rewards.append(reward)
+
+        # Setpoint 2.5 -> 2.0 rad/s reaches TSR 3.0 at 20 m/s; the next step would cross it.
+        self.assertTrue(all(reward != -2.0 for reward in rewards[:5]))
+        self.assertEqual(rewards[5], -2.0)
+        self.assertEqual(observation[4:7], previous[4:7])
+        self.assertAlmostEqual(
+            observation[6] * environment.spec.max_rotor_speed_rad_s
+            * environment.spec.rotor_radius_m / 20.0,
+            3.0,
+        )
+
+    def test_bonus_after_twenty_consecutive_high_efficiency_steps(self) -> None:
+        # Holding Cp/Cp_nom >= 97.5 % for 20 steps in a row pays +5 once, then restarts.
+        spec = TurbineSpec(min_rotor_speed_rad_s=2.0)  # Rotor starts at TSR 7.5 in 8 m/s.
+        environment = self.steady_environment(8.0, 40, spec)
+        environment.reset()
+        pitch_down = self.action(0.0, 0.0, -1.0)
+        hold = self.action(0.0, 0.0, 0.0)
+
+        _, first, _ = environment.step(pitch_down)  # Pitch 1 deg: below threshold.
+        rewards = [environment.step(pitch_down)[1]]  # Pitch 0 deg: streak step 1.
+        rewards.extend(environment.step(hold)[1] for _ in range(20))
+
+        self.assertLess(first, 0.975)
+        for reward in rewards[:19]:
+            self.assertGreaterEqual(reward, 0.975)
+            self.assertLessEqual(reward, 1.0)
+        self.assertEqual(rewards[19], 5.0)
+        self.assertGreaterEqual(rewards[20], 0.975)
+        self.assertLessEqual(rewards[20], 1.0)
+
+    def test_rewards_are_penalty_bonus_or_normalized_cp(self) -> None:
+        # Random play on turbulent wind yields only -2, +5, or a value in [0, 1].
+        environment = BEMWindEnvironment(episode_steps=300, wind_seed=11)
+        rng = random.Random(3)
+        environment.reset()
+        rewards = []
+        done = False
+        while not done:
+            _, reward, done = environment.step(rng.randrange(environment.action_size))
+            rewards.append(reward)
+
+        normal = [reward for reward in rewards if reward not in (-2.0, 5.0)]
+        self.assertGreater(len(normal), 0)
+        for reward in normal:
+            self.assertGreaterEqual(reward, 0.0)
+            self.assertLessEqual(reward, 1.0)
 
 
 if __name__ == "__main__":

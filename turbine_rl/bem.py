@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import itertools
 import math
 import random
@@ -78,6 +79,9 @@ class BEMResult:
     power_w: float
     torque_nm: float
     thrust_n: float
+    # Extreme blade-element angles of attack at the converged solution (NaN if no inflow).
+    min_angle_of_attack_deg: float = math.nan
+    max_angle_of_attack_deg: float = math.nan
 
 
 def generate_turbulent_wind(
@@ -145,6 +149,7 @@ class BladeElementMomentumModel:
         edges.append(spec.rotor_radius_m)
         total_torque = 0.0
         total_thrust = 0.0
+        angles_of_attack_deg: list[float] = []
         for index, radius in enumerate(radii):
             # Solve one annular blade element with Prandtl hub and tip-loss factors.
             annulus_width = edges[index + 1] - edges[index]
@@ -237,6 +242,7 @@ class BladeElementMomentumModel:
             angle_of_attack = inflow_angle - math.radians(
                 spec.twist_deg[index] + pitch_deg
             )
+            angles_of_attack_deg.append(math.degrees(angle_of_attack))
             lift_coefficient = max(
                 -1.5, min(1.5, 2.0 * math.pi * angle_of_attack)
             )
@@ -248,13 +254,76 @@ class BladeElementMomentumModel:
 
         # Convert integrated aerodynamic torque to non-negative shaft power.
         torque = max(total_torque, 0.0)
-        return BEMResult(max(torque * rotor_speed_rad_s, 0.0), torque, max(total_thrust, 0.0))
+        return BEMResult(
+            max(torque * rotor_speed_rad_s, 0.0),
+            torque,
+            max(total_thrust, 0.0),
+            min(angles_of_attack_deg),
+            max(angles_of_attack_deg),
+        )
 
     @staticmethod
     def _loss_factor(blade_count: int, exponent_argument: float) -> float:
         # Calculate a bounded Prandtl loss factor near blade tips or the hub.
         exponent = math.exp(-max(blade_count * exponent_argument / 2.0, 0.0))
         return 2.0 / math.pi * math.acos(max(-1.0, min(1.0, exponent)))
+
+
+def power_coefficient(spec: TurbineSpec, power_w: float, wind_speed_m_s: float) -> float:
+    # Normalize aerodynamic rotor power by the power in the free-stream wind.
+    if wind_speed_m_s <= 1e-6:
+        return 0.0
+    available_w = (
+        0.5
+        * spec.air_density_kg_m3
+        * math.pi
+        * spec.rotor_radius_m**2
+        * wind_speed_m_s**3
+    )
+    return power_w / available_w
+
+
+@functools.lru_cache(maxsize=None)
+def nominal_power_coefficient(spec: TurbineSpec) -> float:
+    # Find the peak zero-yaw Cp by a coarse TSR/pitch sweep refined around the best point.
+    # Cp depends only on TSR and pitch in this solver, so one reference wind speed suffices.
+    model = BladeElementMomentumModel(spec)
+    wind_speed = spec.rated_wind_speed_m_s
+
+    def cp_at(tsr: float, pitch: float) -> float:
+        rotor_speed = tsr * wind_speed / spec.rotor_radius_m
+        result = model.calculate(wind_speed, rotor_speed, pitch, 0.0)
+        return power_coefficient(spec, result.power_w, wind_speed)
+
+    def sweep(tsr_values, pitch_values) -> tuple[float, float, float]:
+        return max(
+            (cp_at(tsr, pitch), tsr, pitch)
+            for tsr in tsr_values
+            for pitch in pitch_values
+        )
+
+    def grid(lower: float, upper: float, step: float) -> list[float]:
+        count = int(round((upper - lower) / step))
+        return [lower + index * step for index in range(count + 1)]
+
+    best_cp, best_tsr, best_pitch = sweep(
+        grid(0.5, 20.0, 0.5), grid(0.0, spec.max_pitch_deg, 1.0)
+    )
+    for tsr_step, pitch_step in ((0.05, 0.1), (0.005, 0.01)):
+        tsr_values = grid(
+            max(0.1, best_tsr - 10 * tsr_step), best_tsr + 10 * tsr_step, tsr_step
+        )
+        pitch_values = [
+            pitch
+            for pitch in grid(best_pitch - 10 * pitch_step, best_pitch + 10 * pitch_step, pitch_step)
+            if 0.0 <= pitch <= spec.max_pitch_deg
+        ]
+        best_cp, best_tsr, best_pitch = max(
+            (best_cp, best_tsr, best_pitch), sweep(tsr_values, pitch_values)
+        )
+    if best_cp <= 0:
+        raise ValueError("Turbine spec produces no positive power coefficient")
+    return best_cp
 
 
 @dataclass(frozen=True)
@@ -273,6 +342,13 @@ class BEMWindEnvironment:
         BEMControlAction(*values)
         for values in itertools.product((-0.1, 0.0, 0.1), (-5.0, 0.0, 5.0), (-1.0, 0.0, 1.0))
     )
+    # Reward terms and allowed operating set S from Soler et al. (2024), Sec. 2.2.3.
+    FORBIDDEN_ACTION_REWARD = -2.0
+    SUSTAINED_EFFICIENCY_REWARD = 5.0
+    SUSTAINED_EFFICIENCY_THRESHOLD = 0.975
+    SUSTAINED_EFFICIENCY_STEPS = 20
+    TIP_SPEED_RATIO_BOUNDS = (3.0, 12.0)
+    ANGLE_OF_ATTACK_BOUNDS_DEG = (-10.0, 15.0)
 
     def __init__(
         self,
@@ -316,9 +392,12 @@ class BEMWindEnvironment:
             for sample in self.wind_profile
         ):
             raise ValueError("Wind profile readings must be finite with non-negative speed")
+        self._cp_nominal = nominal_power_coefficient(spec)
         self._index = 0
         self._episode_energy_j = 0.0
         self._last_power_w = 0.0
+        self._last_power_coefficient = 0.0
+        self._high_efficiency_streak = 0
         self._rotor_speed_rad_s = spec.min_rotor_speed_rad_s
         self._rotor_speed_target_rad_s = spec.min_rotor_speed_rad_s
         self._yaw_heading_deg = 0.0
@@ -371,6 +450,16 @@ class BEMWindEnvironment:
         return self._episode_energy_j
 
     @property
+    def nominal_power_coefficient(self) -> float:
+        # Peak zero-yaw Cp of this turbine, the reward's normalizing constant.
+        return self._cp_nominal
+
+    @property
+    def last_power_coefficient(self) -> float:
+        # Aerodynamic Cp from the most recent step, before generator losses.
+        return self._last_power_coefficient
+
+    @property
     def duration_seconds(self) -> float:
         # Convert profile length to elapsed simulated seconds.
         return len(self.wind_profile) * self.spec.time_step_s
@@ -380,6 +469,8 @@ class BEMWindEnvironment:
         self._index = 0
         self._episode_energy_j = 0.0
         self._last_power_w = 0.0
+        self._last_power_coefficient = 0.0
+        self._high_efficiency_streak = 0
         self._rotor_speed_rad_s = self.spec.min_rotor_speed_rad_s
         self._rotor_speed_target_rad_s = self._optimal_speed(
             self.wind_profile[0].speed_m_s
@@ -395,24 +486,13 @@ class BEMWindEnvironment:
         wind = self.wind_profile[self._index]
         control = self.ACTIONS[action]
         spec = self.spec
-        self._rotor_speed_target_rad_s = self._clip(
-            self._rotor_speed_target_rad_s + control.rotor_speed_delta_rad_s,
-            spec.min_rotor_speed_rad_s,
-            spec.max_rotor_speed_rad_s,
-        )
-        self._yaw_heading_deg = self._clip(
-            self._yaw_heading_deg + control.yaw_delta_deg, -180.0, 180.0
-        )
-        self._pitch_deg = self._clip(
-            self._pitch_deg + control.pitch_delta_deg, 0.0, spec.max_pitch_deg
-        )
-        yaw_error = self._wrap_degrees(wind.direction_error_deg - self._yaw_heading_deg)
-        aerodynamic = self.model.calculate(
-            wind.speed_m_s,
-            self._rotor_speed_rad_s,
-            self._pitch_deg,
-            yaw_error,
-        )
+        aerodynamic = self._apply_if_allowed(control, wind)
+        forbidden = aerodynamic is None
+        if forbidden:
+            # Revoke the action: keep the current controls and simulate the step with them.
+            aerodynamic = self._aerodynamics(
+                wind, self._yaw_heading_deg, self._pitch_deg
+            )
         generator_torque = self._clip(
             aerodynamic.torque_nm
             + spec.generator_gain_nm_per_rad_s
@@ -433,16 +513,113 @@ class BEMWindEnvironment:
             spec.rated_power_w,
         )
         self._episode_energy_j += self._last_power_w * spec.time_step_s
-        overspeed = max(
-            self._rotor_speed_rad_s - spec.max_rotor_speed_rad_s * 0.95, 0.0
+        self._last_power_coefficient = power_coefficient(
+            spec, aerodynamic.power_w, wind.speed_m_s
         )
-        reward = self._last_power_w / spec.rated_power_w - 5.0 * (
-            overspeed / spec.max_rotor_speed_rad_s
-        ) ** 2
+        reward = self._reward(forbidden)
         self._index += 1
         terminated = self._index >= len(self.wind_profile)
         next_wind = self.wind_profile[min(self._index, len(self.wind_profile) - 1)]
         return self._observation(next_wind), reward, terminated
+
+    def _reward(self, forbidden: bool) -> float:
+        # Score Cp/Cp_nom, penalize revoked actions, and pay a bonus for sustained efficiency.
+        if forbidden:
+            self._high_efficiency_streak = 0
+            return self.FORBIDDEN_ACTION_REWARD
+        efficiency = self._clip(
+            self._last_power_coefficient / self._cp_nominal, 0.0, 1.0
+        )
+        if efficiency < self.SUSTAINED_EFFICIENCY_THRESHOLD:
+            self._high_efficiency_streak = 0
+            return efficiency
+        self._high_efficiency_streak += 1
+        if self._high_efficiency_streak < self.SUSTAINED_EFFICIENCY_STEPS:
+            return efficiency
+        # Pay the bonus once per completed run, then start counting the next run.
+        self._high_efficiency_streak = 0
+        return self.SUSTAINED_EFFICIENCY_REWARD
+
+    def _apply_if_allowed(
+        self, control: BEMControlAction, wind: WindCondition
+    ) -> BEMResult | None:
+        # Commit the action and return its BEM loads, or None if it would leave the set S.
+        spec = self.spec
+        target = self._rotor_speed_target_rad_s + control.rotor_speed_delta_rad_s
+        yaw_heading = self._clip(
+            self._yaw_heading_deg + control.yaw_delta_deg, -180.0, 180.0
+        )
+        pitch = self._pitch_deg + control.pitch_delta_deg
+        tolerance = 1e-9
+        # Actuator limits: the current state always satisfies them.
+        if (
+            self._excess(target, spec.min_rotor_speed_rad_s, spec.max_rotor_speed_rad_s)
+            > tolerance
+            or self._excess(pitch, 0.0, spec.max_pitch_deg) > tolerance
+        ):
+            return None
+        # Wind-dependent limits: wind can push the current state outside them, so an
+        # action is forbidden only if it adds to a violation, never for one it inherits.
+        tsr_bounds = self.TIP_SPEED_RATIO_BOUNDS
+        yaw_limit = spec.max_yaw_error_deg
+        if self._excess(
+            self._tip_speed_ratio(target, wind), *tsr_bounds
+        ) > self._excess(
+            self._tip_speed_ratio(self._rotor_speed_target_rad_s, wind), *tsr_bounds
+        ) + tolerance:
+            return None
+        if self._excess(
+            self._yaw_error(wind, yaw_heading), -yaw_limit, yaw_limit
+        ) > self._excess(
+            self._yaw_error(wind, self._yaw_heading_deg), -yaw_limit, yaw_limit
+        ) + tolerance:
+            return None
+        aerodynamic = self._aerodynamics(wind, yaw_heading, pitch)
+        excess = self._angle_of_attack_excess(aerodynamic)
+        if excess > tolerance:
+            current = self._aerodynamics(wind, self._yaw_heading_deg, self._pitch_deg)
+            if excess > self._angle_of_attack_excess(current) + tolerance:
+                return None
+        self._rotor_speed_target_rad_s = target
+        self._yaw_heading_deg = yaw_heading
+        self._pitch_deg = pitch
+        return aerodynamic
+
+    def _aerodynamics(
+        self, wind: WindCondition, yaw_heading_deg: float, pitch_deg: float
+    ) -> BEMResult:
+        # Evaluate BEM loads at the current rotor speed for a candidate yaw and pitch.
+        return self.model.calculate(
+            wind.speed_m_s,
+            self._rotor_speed_rad_s,
+            pitch_deg,
+            self._yaw_error(wind, yaw_heading_deg),
+        )
+
+    def _angle_of_attack_excess(self, aerodynamic: BEMResult) -> float:
+        # Measure how far the blade angles of attack fall outside the allowed band.
+        lower, upper = self.ANGLE_OF_ATTACK_BOUNDS_DEG
+        if not math.isfinite(aerodynamic.min_angle_of_attack_deg):
+            return 0.0
+        return max(
+            self._excess(aerodynamic.min_angle_of_attack_deg, lower, upper),
+            self._excess(aerodynamic.max_angle_of_attack_deg, lower, upper),
+        )
+
+    def _tip_speed_ratio(self, rotor_speed_rad_s: float, wind: WindCondition) -> float:
+        # Tip-speed ratio of a rotor-speed setpoint; undefined (treated as allowed) in calm air.
+        if wind.speed_m_s <= 1e-6:
+            return sum(self.TIP_SPEED_RATIO_BOUNDS) / 2.0
+        return rotor_speed_rad_s * self.spec.rotor_radius_m / wind.speed_m_s
+
+    def _yaw_error(self, wind: WindCondition, yaw_heading_deg: float) -> float:
+        # Misalignment between the wind direction and a nacelle heading.
+        return self._wrap_degrees(wind.direction_error_deg - yaw_heading_deg)
+
+    @staticmethod
+    def _excess(value: float, lower: float, upper: float) -> float:
+        # Distance by which a value lies outside a closed interval (zero inside).
+        return max(lower - value, value - upper, 0.0)
 
     def _observation(self, wind: WindCondition) -> list[float]:
         # Normalize wind, yaw, rotor, pitch, setpoint, and recent generation state.
