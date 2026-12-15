@@ -283,8 +283,22 @@ def power_coefficient(spec: TurbineSpec, power_w: float, wind_speed_m_s: float) 
     return power_w / available_w
 
 
-@functools.lru_cache(maxsize=None)
+@dataclass(frozen=True)
+class NominalOperatingPoint:
+    """Peak zero-yaw power coefficient and the TSR and pitch that reach it."""
+
+    power_coefficient: float
+    tip_speed_ratio: float
+    pitch_deg: float
+
+
 def nominal_power_coefficient(spec: TurbineSpec) -> float:
+    # Peak zero-yaw Cp of a turbine (Cp_nom), the reward and CCF normalizer.
+    return nominal_operating_point(spec).power_coefficient
+
+
+@functools.lru_cache(maxsize=None)
+def nominal_operating_point(spec: TurbineSpec) -> NominalOperatingPoint:
     # Find the peak zero-yaw Cp by a coarse TSR/pitch sweep refined around the best point.
     # Cp depends only on TSR and pitch in this solver, so one reference wind speed suffices.
     model = BladeElementMomentumModel(spec)
@@ -323,7 +337,7 @@ def nominal_power_coefficient(spec: TurbineSpec) -> float:
         )
     if best_cp <= 0:
         raise ValueError("Turbine spec produces no positive power coefficient")
-    return best_cp
+    return NominalOperatingPoint(best_cp, best_tsr, best_pitch)
 
 
 @dataclass(frozen=True)
@@ -546,9 +560,9 @@ class BEMWindEnvironment:
         # Commit the action and return its BEM loads, or None if it would leave the set S.
         spec = self.spec
         target = self._rotor_speed_target_rad_s + control.rotor_speed_delta_rad_s
-        yaw_heading = self._clip(
-            self._yaw_heading_deg + control.yaw_delta_deg, -180.0, 180.0
-        )
+        # Yaw heading is unbounded so it can follow continuous (unwrapped) wind
+        # directions; only the misalignment is limited, by max_yaw_error_deg.
+        yaw_heading = self._yaw_heading_deg + control.yaw_delta_deg
         pitch = self._pitch_deg + control.pitch_delta_deg
         tolerance = 1e-9
         # Actuator limits: the current state always satisfies them.
@@ -630,10 +644,10 @@ class BEMWindEnvironment:
             math.cos(math.radians(yaw_error)),
             self._rotor_speed_rad_s / self.spec.max_rotor_speed_rad_s,
             self._pitch_deg / self.spec.max_pitch_deg,
-            self._yaw_heading_deg / 180.0,
+            self._wrap_degrees(self._yaw_heading_deg) / 180.0,
             self._rotor_speed_target_rad_s / self.spec.max_rotor_speed_rad_s,
             self._last_power_w / self.spec.rated_power_w,
-            wind.direction_error_deg / 180.0,
+            self._wrap_degrees(wind.direction_error_deg) / 180.0,
         ]
 
     def _optimal_speed(self, wind_speed_m_s: float) -> float:

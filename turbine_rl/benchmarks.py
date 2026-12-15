@@ -12,6 +12,7 @@ from turbine_rl.bem import (
     BEMControlAction,
     BEMWindEnvironment,
     annual_energy_mwh,
+    nominal_operating_point,
 )
 
 
@@ -109,6 +110,49 @@ class PIDController:
     ) -> BEMControlAction:
         # Construct the exact action-table entry without duplicating action ordering.
         return BEMControlAction(rotor_delta, yaw_delta, pitch_delta)
+
+
+class UncontrolledPolicy:
+    """Fixed operating conditions: never changes rotor speed, yaw, or pitch."""
+
+    def __init__(self, environment: BEMWindEnvironment) -> None:
+        # Find the action that leaves every control unchanged.
+        self._hold = environment.ACTIONS.index(BEMControlAction(0.0, 0.0, 0.0))
+
+    def select_action(self, observation: list[float]) -> int:
+        # Always hold the current controls.
+        return self._hold
+
+
+class NominalOptimumPolicy:
+    """Steps each control toward the nominal optimum: Cp_nom's TSR and pitch, zero yaw error."""
+
+    def __init__(self, environment: BEMWindEnvironment) -> None:
+        # Read the optimum operating point and the action step sizes.
+        self.environment = environment
+        self.optimum = nominal_operating_point(environment.spec)
+
+    def select_action(self, observation: list[float]) -> int:
+        # Move the setpoint, yaw, and pitch one step toward the optimum when off by over half a step.
+        spec = self.environment.spec
+        wind_speed = observation[0] * spec.rated_wind_speed_m_s
+        yaw_error = math.degrees(math.atan2(observation[1], observation[2]))
+        pitch = observation[4] * spec.max_pitch_deg
+        rotor_target = observation[6] * spec.max_rotor_speed_rad_s
+        desired_target = min(
+            spec.max_rotor_speed_rad_s,
+            max(
+                spec.min_rotor_speed_rad_s,
+                self.optimum.tip_speed_ratio * wind_speed / spec.rotor_radius_m,
+            ),
+        )
+        return self.environment.ACTIONS.index(
+            BEMControlAction(
+                PIDController._discrete_step(desired_target - rotor_target, 0.05, 0.1),
+                PIDController._discrete_step(yaw_error, 2.5, 5.0),
+                PIDController._discrete_step(self.optimum.pitch_deg - pitch, 0.5, 1.0),
+            )
+        )
 
 
 class ValueIterationController:
