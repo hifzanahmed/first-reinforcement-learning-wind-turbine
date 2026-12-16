@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from turbine_rl.agent import DoubleDQNAgent
+from turbine_rl.config import CONFIG, HYPERPARAMETER_SETS
 from turbine_rl.environment import Environment
+
+DEFAULTS = HYPERPARAMETER_SETS[CONFIG.hyperparameter_set]
 
 
 @dataclass(frozen=True)
@@ -21,9 +24,9 @@ def train(
     environment: Environment,
     agent: DoubleDQNAgent,
     episodes: int,
-    epsilon_start: float = 1.0,
-    epsilon_end: float = 0.05,
-    epsilon_decay: float = 0.995,
+    epsilon_start: float = DEFAULTS.epsilon_start,
+    epsilon_end: float = DEFAULTS.epsilon_end,
+    epsilon_decay: float = DEFAULTS.epsilon_decay,
     validation_environment: Environment | None = None,
     validation_interval: int = 1,
     beta_start: float = 0.4,

@@ -13,6 +13,11 @@ import torch
 from torch import nn
 from torch.optim import Adam
 
+from turbine_rl.config import Hyperparameters
+
+# Network shape of checkpoints saved before the shape was recorded.
+LEGACY_HIDDEN_SIZES = (128, 128)
+
 
 @dataclass
 class Experience:
@@ -91,16 +96,21 @@ class ReplayBuffer:
 
 
 class QNetwork(nn.Module):
-    def __init__(self, observation_size: int, action_size: int) -> None:
-        # Build a compact MLP mapping observations to one Q-value per action.
+    def __init__(
+        self,
+        observation_size: int,
+        action_size: int,
+        hidden_sizes: Sequence[int] = LEGACY_HIDDEN_SIZES,
+    ) -> None:
+        # Build a ReLU MLP mapping observations to one Q-value per action.
         super().__init__()
-        self.layers = nn.Sequential(
-            nn.Linear(observation_size, 128),
-            nn.ReLU(),
-            nn.Linear(128, 128),
-            nn.ReLU(),
-            nn.Linear(128, action_size),
-        )
+        layers: list[nn.Module] = []
+        input_size = observation_size
+        for hidden_size in hidden_sizes:
+            layers += [nn.Linear(input_size, hidden_size), nn.ReLU()]
+            input_size = hidden_size
+        layers.append(nn.Linear(input_size, action_size))
+        self.layers = nn.Sequential(*layers)
 
     def forward(self, observations: torch.Tensor) -> torch.Tensor:
         # Return action values for each observation in the batch.
@@ -118,29 +128,74 @@ class DoubleDQNAgent:
         batch_size: int = 64,
         target_update_interval: int = 100,
         device: torch.device | None = None,
+        hidden_sizes: Sequence[int] = LEGACY_HIDDEN_SIZES,
+        loss: str = "huber",
+        l2_strength: float = 0.0,
+        soft_update_tau: float | None = None,
+        gradient_passes: int = 1,
+        per_alpha: float = 0.6,
+        per_epsilon: float = 1e-5,
     ) -> None:
         # Validate dimensions and establish the online/target learner pair.
         if observation_size < 1 or action_size < 1:
             raise ValueError("Observation and action sizes must be positive")
         if batch_size < 1 or target_update_interval < 1:
             raise ValueError("Batch size and target update interval must be positive")
+        if not hidden_sizes or any(size < 1 for size in hidden_sizes):
+            raise ValueError("Hidden layer sizes must be positive")
+        if loss not in ("mse", "huber"):
+            raise ValueError("Loss must be 'mse' or 'huber'")
+        if l2_strength < 0.0 or gradient_passes < 1:
+            raise ValueError("L2 strength must be non-negative and gradient passes positive")
+        if soft_update_tau is not None and not 0.0 < soft_update_tau <= 1.0:
+            raise ValueError("Soft update tau must be in (0, 1]")
 
         self.action_size = action_size
         self.observation_size = observation_size
         self.discount_factor = discount_factor
         self.batch_size = batch_size
         self.target_update_interval = target_update_interval
+        self.hidden_sizes = tuple(hidden_sizes)
+        self.loss = loss
+        self.l2_strength = l2_strength
+        self.soft_update_tau = soft_update_tau
+        self.gradient_passes = gradient_passes
         self.device = device or torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
 
-        self.online_network = QNetwork(observation_size, action_size).to(self.device)
-        self.target_network = QNetwork(observation_size, action_size).to(self.device)
+        self.online_network = QNetwork(
+            observation_size, action_size, self.hidden_sizes
+        ).to(self.device)
+        self.target_network = QNetwork(
+            observation_size, action_size, self.hidden_sizes
+        ).to(self.device)
         self.target_network.load_state_dict(self.online_network.state_dict())
         self.target_network.eval()
         self.optimizer = Adam(self.online_network.parameters(), lr=learning_rate)
-        self.replay_buffer = ReplayBuffer(replay_capacity)
+        self.replay_buffer = ReplayBuffer(replay_capacity, per_alpha, per_epsilon)
         self._updates = 0
+
+    @classmethod
+    def from_hyperparameters(
+        cls, observation_size: int, action_size: int, settings: Hyperparameters
+    ) -> DoubleDQNAgent:
+        # Build an agent from one of the named sets in config.py.
+        return cls(
+            observation_size=observation_size,
+            action_size=action_size,
+            learning_rate=settings.learning_rate,
+            discount_factor=settings.discount_factor,
+            batch_size=settings.batch_size,
+            target_update_interval=settings.target_update_interval,
+            hidden_sizes=settings.hidden_sizes,
+            loss=settings.loss,
+            l2_strength=settings.l2_strength,
+            soft_update_tau=settings.soft_update_tau,
+            gradient_passes=settings.gradient_passes,
+            per_alpha=settings.per_alpha,
+            per_epsilon=settings.per_epsilon,
+        )
 
     def select_action(
         self, observation: Sequence[float], epsilon: float = 0.0
@@ -169,7 +224,8 @@ class DoubleDQNAgent:
         self.replay_buffer.add(Experience(state, action, reward, next_state, done))
 
     def train_step(self, beta: float = 0.4) -> float | None:
-        # Apply a weighted Double-DQN update and refresh sampled priorities.
+        # Fit one prioritized batch, refresh its priorities, and update the target network.
+        # Returns the weighted TD loss of the first pass, without the L2 penalty.
         if len(self.replay_buffer) < self.batch_size:
             return None
 
@@ -193,7 +249,9 @@ class DoubleDQNAgent:
         dones = torch.tensor(
             [item.done for item in batch], dtype=torch.float32, device=self.device
         )
-        current_q_values = self.online_network(states).gather(1, actions).squeeze(1)
+        weights = torch.tensor(
+            importance_weights, dtype=torch.float32, device=self.device
+        )
         with torch.no_grad():
             # Double DQN separates action selection from action evaluation:
             # a* = argmax_a Q_online(s', a), then evaluate Q_target(s', a*).
@@ -206,26 +264,46 @@ class DoubleDQNAgent:
             # Terminal transitions have no future return to bootstrap from.
             targets = rewards + self.discount_factor * next_q_values * (1.0 - dones)
 
-        td_errors = targets - current_q_values
-        elementwise_loss = nn.functional.smooth_l1_loss(
-            current_q_values, targets, reduction="none"
+        loss_function = (
+            nn.functional.mse_loss if self.loss == "mse" else nn.functional.smooth_l1_loss
         )
-        weights = torch.tensor(
-            importance_weights, dtype=torch.float32, device=self.device
-        )
-        loss = (elementwise_loss * weights).mean()
-        self.replay_buffer.update_priorities(
-            indices, td_errors.detach().abs().cpu().tolist()
-        )
-        self.optimizer.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(self.online_network.parameters(), max_norm=10.0)
-        self.optimizer.step()
+        first_loss = 0.0
+        for gradient_pass in range(self.gradient_passes):
+            # Every pass fits the same batch to the same fixed targets.
+            q_values = self.online_network(states).gather(1, actions).squeeze(1)
+            td_loss = (loss_function(q_values, targets, reduction="none") * weights).mean()
+            if gradient_pass == 0:
+                first_loss = float(td_loss.item())
+                self.replay_buffer.update_priorities(
+                    indices, (targets - q_values).detach().abs().cpu().tolist()
+                )
+            total_loss = td_loss
+            if self.l2_strength > 0.0:
+                # lambda * ||W||^2 over all weights and biases (Sec. 2.2.2).
+                total_loss = td_loss + self.l2_strength * sum(
+                    parameter.square().sum()
+                    for parameter in self.online_network.parameters()
+                )
+            self.optimizer.zero_grad()
+            total_loss.backward()
+            nn.utils.clip_grad_norm_(self.online_network.parameters(), max_norm=10.0)
+            self.optimizer.step()
 
         self._updates += 1
-        if self._updates % self.target_update_interval == 0:
-            self.target_network.load_state_dict(self.online_network.state_dict())
-        return float(loss.item())
+        self._update_target_network()
+        return first_loss
+
+    def _update_target_network(self) -> None:
+        # Blend in the online weights every iteration, or copy them at an interval.
+        if self.soft_update_tau is None:
+            if self._updates % self.target_update_interval == 0:
+                self.target_network.load_state_dict(self.online_network.state_dict())
+            return
+        with torch.no_grad():
+            for target, online in zip(
+                self.target_network.parameters(), self.online_network.parameters()
+            ):
+                target.lerp_(online, self.soft_update_tau)
 
     def save(self, path: Path) -> None:
         # Persist model dimensions and optimizer state for safe run continuation.
@@ -234,6 +312,7 @@ class DoubleDQNAgent:
                 "format_version": 1,
                 "observation_size": self.observation_size,
                 "action_size": self.action_size,
+                "hidden_sizes": list(self.hidden_sizes),
                 "model_state_dict": self.online_network.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "updates": self._updates,
@@ -251,6 +330,13 @@ class DoubleDQNAgent:
             ):
                 raise ValueError(
                     "Checkpoint observation/action sizes do not match this environment"
+                )
+            saved_sizes = tuple(state_dict.get("hidden_sizes", LEGACY_HIDDEN_SIZES))
+            if saved_sizes != self.hidden_sizes:
+                raise ValueError(
+                    f"Checkpoint hidden layers {saved_sizes} do not match this agent's "
+                    f"{self.hidden_sizes}; load it with the hyperparameter set it was "
+                    "trained with"
                 )
             model_state = state_dict["model_state_dict"]
             self.online_network.load_state_dict(model_state)

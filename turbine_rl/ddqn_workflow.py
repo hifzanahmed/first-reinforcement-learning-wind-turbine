@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from typing import Sequence
@@ -20,7 +20,7 @@ from turbine_rl.benchmarks import (
     UncontrolledPolicy,
     ValueIterationController,
 )
-from turbine_rl.config import CONFIG
+from turbine_rl.config import CONFIG, HYPERPARAMETER_SETS, Hyperparameters
 from turbine_rl.environment import CsvWindEnvironment
 from turbine_rl.scenarios import (
     REAL_WIND_CSV,
@@ -80,10 +80,20 @@ def _parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
         help="Add PID and value-iteration rows to the CCF table",
     )
     parser.add_argument("--vi-sample-steps", type=int, default=2000)
-    parser.add_argument("--episodes", type=int, default=CONFIG.episodes)
-    parser.add_argument("--batch-size", type=int, default=CONFIG.batch_size)
     parser.add_argument(
-        "--target-update-interval", type=int, default=CONFIG.target_update_interval
+        "--hyperparameters",
+        choices=tuple(HYPERPARAMETER_SETS),
+        default=CONFIG.hyperparameter_set,
+        help="Learning settings: Soler et al.'s optimized set or this project's old ones",
+    )
+    parser.add_argument(
+        "--episodes", type=int, help="Override the set's number of episodes"
+    )
+    parser.add_argument("--batch-size", type=int, help="Override the set's batch size")
+    parser.add_argument(
+        "--target-update-interval",
+        type=int,
+        help="Override the hard target copy interval (legacy set only)",
     )
     parser.add_argument("--seed", type=int, default=CONFIG.seed)
     parser.add_argument("--checkpoint", type=Path, default=CONFIG.checkpoint_path)
@@ -103,6 +113,26 @@ def _parse_start_date(value: str) -> date | None:
         raise argparse.ArgumentTypeError(
             f"expected YYYY-MM-DD or 'all', got '{value}'"
         ) from exc
+
+
+def _resolve_hyperparameters(args: argparse.Namespace) -> Hyperparameters:
+    # Start from the named set and apply any command-line overrides.
+    settings = HYPERPARAMETER_SETS[args.hyperparameters]
+    if args.target_update_interval is not None and settings.soft_update_tau is not None:
+        raise ValueError(
+            "--target-update-interval has no effect with soft target updates; "
+            "use --hyperparameters legacy"
+        )
+    overrides = {
+        name: getattr(args, name)
+        for name in ("episodes", "batch_size", "target_update_interval")
+        if getattr(args, name) is not None
+    }
+    if any(value < 1 for value in overrides.values()):
+        raise ValueError(
+            "episodes, batch size, and target update interval must be positive"
+        )
+    return replace(settings, **overrides)
 
 
 def _seed_everything(seed: int) -> None:
@@ -125,14 +155,7 @@ def _write_metrics(path: Path, metrics: list[EpisodeMetrics]) -> None:
 def main(arguments: Sequence[str] | None = None) -> None:
     # Train DDQN on random steady winds, then report CCF on narrow, wide, and real winds.
     args = _parse_args(arguments) # cli run time arguments or test-supplied arguments by user
-    if (
-        args.episodes < 1
-        or args.batch_size < 1
-        or args.target_update_interval < 1
-    ):
-        raise ValueError(
-            "episodes, batch size, and target update interval must be positive"
-        )
+    settings = _resolve_hyperparameters(args)
     if args.vi_sample_steps < 1:
         raise ValueError("value-iteration sample steps must be positive")
     if args.real_days < 1:
@@ -150,11 +173,10 @@ def main(arguments: Sequence[str] | None = None) -> None:
         if args.environment == "bem"
         else CsvWindEnvironment(args.csv)
     )
-    agent = DoubleDQNAgent(
-        observation_size=training_environment.observation_size,
-        action_size=training_environment.action_size,
-        batch_size=args.batch_size,
-        target_update_interval=args.target_update_interval,
+    agent = DoubleDQNAgent.from_hyperparameters(
+        training_environment.observation_size,
+        training_environment.action_size,
+        settings,
     )
     # Optional resume logic: CONFIG.load_path defaults to None, so this is skipped
     # unless a checkpoint path is explicitly supplied with --load. this is junk code and no use until checkpoint is saved and provided.
@@ -162,7 +184,14 @@ def main(arguments: Sequence[str] | None = None) -> None:
         agent.load(args.load)
 
     if not args.eval_only:
-        history = train(training_environment, agent, episodes=args.episodes)
+        history = train(
+            training_environment,
+            agent,
+            episodes=settings.episodes,
+            epsilon_start=settings.epsilon_start,
+            epsilon_end=settings.epsilon_end,
+            epsilon_decay=settings.epsilon_decay,
+        )
         if args.checkpoint is not None:
             # Save a versioned checkpoint after the final training episode.
             args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
