@@ -10,6 +10,7 @@ from typing import Protocol
 
 from turbine_rl.bem import (
     BEMControlAction,
+    HOLD,
     BEMWindEnvironment,
     annual_energy_mwh,
     nominal_operating_point,
@@ -17,9 +18,9 @@ from turbine_rl.bem import (
 
 
 class DiscretePolicy(Protocol):
-    """A policy that selects one discrete action from a normalized state."""
+    """A policy that picks an action index, or a combined move (see BEMWindEnvironment.step)."""
 
-    def select_action(self, observation: list[float]) -> int: ...
+    def select_action(self, observation: list[float]) -> int | BEMControlAction: ...
 
 
 @dataclass(frozen=True)
@@ -43,9 +44,12 @@ class PIDController:
         self._integrals = {"yaw": 0.0, "rotor": 0.0, "pitch": 0.0}
         self._previous_errors: dict[str, float] = {}
 
-    def select_action(self, observation: list[float]) -> int:
+    def select_action(self, observation: list[float]) -> BEMControlAction:
         # Track nominal rotor speed, wind direction, and pitch with discrete PID outputs.
+        # Like the paper's PID (Appendix B), it may move all three controls each turn,
+        # by at most one step of the environment's action set.
         spec = self.environment.spec
+        steps = self.environment.action_set
         wind_speed = observation[0] * spec.rated_wind_speed_m_s
         yaw_error = math.degrees(math.atan2(observation[1], observation[2]))
         pitch = observation[4] * spec.max_pitch_deg
@@ -63,11 +67,12 @@ class PIDController:
         pitch_signal = self._pid_output(
             "pitch", desired_pitch - pitch, 0.8, 0.02, 0.05, 10.0
         )
-        rotor_delta = self._discrete_step(rotor_signal, 0.03, 0.1)
-        yaw_delta = self._discrete_step(yaw_signal, 2.0, 5.0)
-        pitch_delta = self._discrete_step(pitch_signal, 0.2, 1.0)
-        return self.environment.ACTIONS.index(
-            self._action(rotor_delta, yaw_delta, pitch_delta)
+        # Dead zones are fixed fractions of a step (0.03 rad/s, 2 deg, and 0.2 deg
+        # for the 27-action steps), so that set behaves exactly as before.
+        return BEMControlAction(
+            self._discrete_step(rotor_signal, 0.3 * steps.rotor_step_rad_s, steps.rotor_step_rad_s),
+            self._discrete_step(yaw_signal, 0.4 * steps.yaw_step_deg, steps.yaw_step_deg),
+            self._discrete_step(pitch_signal, 0.2 * steps.pitch_step_deg, steps.pitch_step_deg),
         )
 
     def _pid_output(
@@ -104,20 +109,13 @@ class PIDController:
             return -step
         return 0.0
 
-    @staticmethod
-    def _action(
-        rotor_delta: float, yaw_delta: float, pitch_delta: float
-    ) -> BEMControlAction:
-        # Construct the exact action-table entry without duplicating action ordering.
-        return BEMControlAction(rotor_delta, yaw_delta, pitch_delta)
-
 
 class UncontrolledPolicy:
     """Fixed operating conditions: never changes rotor speed, yaw, or pitch."""
 
     def __init__(self, environment: BEMWindEnvironment) -> None:
         # Find the action that leaves every control unchanged.
-        self._hold = environment.ACTIONS.index(BEMControlAction(0.0, 0.0, 0.0))
+        self._hold = environment.actions.index(HOLD)
 
     def select_action(self, observation: list[float]) -> int:
         # Always hold the current controls.
@@ -132,9 +130,10 @@ class NominalOptimumPolicy:
         self.environment = environment
         self.optimum = nominal_operating_point(environment.spec)
 
-    def select_action(self, observation: list[float]) -> int:
-        # Move the setpoint, yaw, and pitch one step toward the optimum when off by over half a step.
+    def select_action(self, observation: list[float]) -> BEMControlAction:
+        # Move rotor speed, yaw, and pitch one step toward the optimum when off by over half a step.
         spec = self.environment.spec
+        steps = self.environment.action_set
         wind_speed = observation[0] * spec.rated_wind_speed_m_s
         yaw_error = math.degrees(math.atan2(observation[1], observation[2]))
         pitch = observation[4] * spec.max_pitch_deg
@@ -146,12 +145,14 @@ class NominalOptimumPolicy:
                 self.optimum.tip_speed_ratio * wind_speed / spec.rotor_radius_m,
             ),
         )
-        return self.environment.ACTIONS.index(
-            BEMControlAction(
-                PIDController._discrete_step(desired_target - rotor_target, 0.05, 0.1),
-                PIDController._discrete_step(yaw_error, 2.5, 5.0),
-                PIDController._discrete_step(self.optimum.pitch_deg - pitch, 0.5, 1.0),
-            )
+        return BEMControlAction(
+            PIDController._discrete_step(
+                desired_target - rotor_target, 0.5 * steps.rotor_step_rad_s, steps.rotor_step_rad_s
+            ),
+            PIDController._discrete_step(yaw_error, 0.5 * steps.yaw_step_deg, steps.yaw_step_deg),
+            PIDController._discrete_step(
+                self.optimum.pitch_deg - pitch, 0.5 * steps.pitch_step_deg, steps.pitch_step_deg
+            ),
         )
 
 
@@ -191,8 +192,10 @@ class ValueIterationController:
             # Collect one stochastic-policy transition for the empirical model.
             action = rng.randrange(self.environment.action_size)
             next_state, reward, done = self.environment.step(action)
+            # Like DDQN, keep valuing the future after a non-terminal episode end (a win).
+            terminal = getattr(self.environment, "last_step_terminal", done)
             transitions[self._state_key(state), action].append(
-                (self._state_key(next_state), reward, int(done))
+                (self._state_key(next_state), reward, int(terminal))
             )
             state = self.environment.reset() if done else next_state
 

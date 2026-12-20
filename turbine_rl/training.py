@@ -65,7 +65,10 @@ def train(
             # Record transitions and anneal PER correction while updating DDQN.
             action = agent.select_action(state, epsilon)
             next_state, reward, done = environment.step(action)
-            agent.remember(state, action, reward, next_state, done)
+            # Only a true end drops future reward from the learning target; an episode
+            # can stop without one (a win in SteadyWindEnvironment).
+            terminal = getattr(environment, "last_step_terminal", done)
+            agent.remember(state, action, reward, next_state, terminal)
             loss = agent.train_step(beta=beta)
             if loss is not None:
                 losses.append(loss)

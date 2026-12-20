@@ -25,10 +25,9 @@ class TurbineSpec:
     air_density_kg_m3: float = 1.225
     rated_wind_speed_m_s: float = 12.0
     rated_power_w: float = 2_000_000.0
-    min_rotor_speed_rad_s: float = 0.3
-    max_rotor_speed_rad_s: float = 2.5
-    rotor_inertia_kg_m2: float = 4_000_000.0
-    generator_gain_nm_per_rad_s: float = 100_000.0
+    # Allowed rotor speed of Soler et al. (2024), Sec. 2.2: 6-25 rpm.
+    min_rotor_speed_rad_s: float = 6.0 * 2.0 * math.pi / 60.0
+    max_rotor_speed_rad_s: float = 25.0 * 2.0 * math.pi / 60.0
     time_step_s: float = 1.0
     max_pitch_deg: float = 25.0
     max_yaw_error_deg: float = 30.0
@@ -52,13 +51,11 @@ class TurbineSpec:
         if (
             self.rated_power_w <= 0
             or self.rated_wind_speed_m_s <= 0
-            or self.rotor_inertia_kg_m2 <= 0
             or self.air_density_kg_m3 <= 0
             or self.time_step_s <= 0
             or self.max_rotor_speed_rad_s <= self.min_rotor_speed_rad_s
             or self.min_rotor_speed_rad_s <= 0
             or self.max_pitch_deg <= 0
-            or self.generator_gain_nm_per_rad_s < 0
             or self.tip_speed_ratio <= 0
         ):
             raise ValueError("Turbine operating parameters are outside valid ranges")
@@ -342,20 +339,75 @@ def nominal_operating_point(spec: TurbineSpec) -> NominalOperatingPoint:
 
 @dataclass(frozen=True)
 class BEMControlAction:
-    """Discrete commanded changes for rotor-speed setpoint, yaw, and pitch."""
+    """Discrete commanded changes for rotor speed, yaw, and pitch."""
 
     rotor_speed_delta_rad_s: float
     yaw_delta_deg: float
     pitch_delta_deg: float
 
 
+HOLD = BEMControlAction(0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class ActionSet:
+    """The discrete actions an agent may choose from, and their step sizes."""
+
+    name: str
+    rotor_step_rad_s: float
+    yaw_step_deg: float
+    pitch_step_deg: float
+    # True: every combination of -1/0/+1 steps on all three controls (27 actions).
+    # False: one control changes by one step, or none changes (7 actions).
+    joint: bool
+
+    @property
+    def actions(self) -> tuple[BEMControlAction, ...]:
+        # Build the action table in a fixed, documented order.
+        rotor, yaw, pitch = self.rotor_step_rad_s, self.yaw_step_deg, self.pitch_step_deg
+        if self.joint:
+            return tuple(
+                BEMControlAction(*values)
+                for values in itertools.product(
+                    (-rotor, 0.0, rotor), (-yaw, 0.0, yaw), (-pitch, 0.0, pitch)
+                )
+            )
+        # Soler et al. (2024), Sec. 2.2, actions a1-a7 in the paper's order.
+        return (
+            BEMControlAction(0.0, yaw, 0.0),
+            BEMControlAction(0.0, -yaw, 0.0),
+            BEMControlAction(0.0, 0.0, pitch),
+            BEMControlAction(0.0, 0.0, -pitch),
+            BEMControlAction(rotor, 0.0, 0.0),
+            BEMControlAction(-rotor, 0.0, 0.0),
+            HOLD,
+        )
+
+    def allows(self, control: BEMControlAction) -> bool:
+        # Whether a combined move changes each control by at most one step of this set.
+        return all(
+            any(math.isclose(delta, value, abs_tol=1e-12) for value in (-step, 0.0, step))
+            for delta, step in (
+                (control.rotor_speed_delta_rad_s, self.rotor_step_rad_s),
+                (control.yaw_delta_deg, self.yaw_step_deg),
+                (control.pitch_delta_deg, self.pitch_step_deg),
+            )
+        )
+
+
+ACTION_SETS = {
+    # The paper's 7 actions: yaw +/-1 deg, pitch +/-1 deg, rotor +/-1 rpm, or none.
+    "paper7": ActionSet("paper7", 2.0 * math.pi / 60.0, 1.0, 1.0, joint=False),
+    # This project's earlier 27 joint actions: rotor +/-0.1 rad/s, yaw +/-5 deg,
+    # pitch +/-1 deg, all combinations.
+    "joint27": ActionSet("joint27", 0.1, 5.0, 1.0, joint=True),
+}
+DEFAULT_ACTION_SET = "paper7"
+
+
 class BEMWindEnvironment:
     """Turbulent-wind environment driven by a generic BEM turbine model."""
 
-    ACTIONS = tuple(
-        BEMControlAction(*values)
-        for values in itertools.product((-0.1, 0.0, 0.1), (-5.0, 0.0, 5.0), (-1.0, 0.0, 1.0))
-    )
     # Reward terms and allowed operating set S from Soler et al. (2024), Sec. 2.2.3.
     FORBIDDEN_ACTION_REWARD = -2.0
     SUSTAINED_EFFICIENCY_REWARD = 5.0
@@ -375,8 +427,15 @@ class BEMWindEnvironment:
         wind_csv_path: Path | None = None,
         start_index: int = 0,
         end_index: int | None = None,
+        action_set: str = DEFAULT_ACTION_SET,
     ) -> None:
         # Prepare a deterministic wind episode from a profile, CSV, or synthetic process.
+        if action_set not in ACTION_SETS:
+            raise ValueError(
+                f"Unknown action set '{action_set}'; choose from {', '.join(ACTION_SETS)}"
+            )
+        self.action_set = ACTION_SETS[action_set]
+        self.actions = self.action_set.actions
         self.spec = spec
         self.model = BladeElementMomentumModel(spec)
         if wind_profile is not None and wind_csv_path is not None:
@@ -407,13 +466,17 @@ class BEMWindEnvironment:
         ):
             raise ValueError("Wind profile readings must be finite with non-negative speed")
         self._cp_nominal = nominal_power_coefficient(spec)
+        # True when the last step ended the task with no future reward to come. Never
+        # true here: a turbine has no end state. Episodes stop when the wind record
+        # runs out, at a training time limit, or on a win, but the turbine would keep
+        # running, so learners keep valuing the future (time-limit truncation).
+        self.last_step_terminal = False
         self._index = 0
         self._episode_energy_j = 0.0
         self._last_power_w = 0.0
         self._last_power_coefficient = 0.0
         self._high_efficiency_streak = 0
-        self._rotor_speed_rad_s = spec.min_rotor_speed_rad_s
-        self._rotor_speed_target_rad_s = spec.min_rotor_speed_rad_s
+        self._rotor_speed_rad_s = self._optimal_speed(self.wind_profile[0].speed_m_s)
         self._yaw_heading_deg = 0.0
         self._pitch_deg = 2.0
 
@@ -455,8 +518,8 @@ class BEMWindEnvironment:
 
     @property
     def action_size(self) -> int:
-        # Return the number of rotor-speed/yaw/pitch command combinations.
-        return len(self.ACTIONS)
+        # Return the number of discrete actions in the chosen action set.
+        return len(self.actions)
 
     @property
     def episode_energy_j(self) -> float:
@@ -481,51 +544,49 @@ class BEMWindEnvironment:
     def reset(self) -> list[float]:
         # Reset actuators and rotor state to a repeatable initial operating point.
         self._index = 0
+        self.last_step_terminal = False
         self._episode_energy_j = 0.0
         self._last_power_w = 0.0
         self._last_power_coefficient = 0.0
         self._high_efficiency_streak = 0
-        self._rotor_speed_rad_s = self.spec.min_rotor_speed_rad_s
-        self._rotor_speed_target_rad_s = self._optimal_speed(
-            self.wind_profile[0].speed_m_s
-        )
+        # Start at working speed (TSR 7 in the first wind), inside the allowed range.
+        self._rotor_speed_rad_s = self._optimal_speed(self.wind_profile[0].speed_m_s)
         self._yaw_heading_deg = 0.0
         self._pitch_deg = 2.0
         return self._observation(self.wind_profile[0])
 
-    def step(self, action: int) -> tuple[list[float], float, bool]:
-        # Apply controls, run BEM loads, advance rotor dynamics, and accumulate energy.
-        if not 0 <= action < self.action_size:
-            raise ValueError(f"Action must be in [0, {self.action_size - 1}]")
+    def step(
+        self, action: int | BEMControlAction
+    ) -> tuple[list[float], float, bool]:
+        """Apply an action, solve BEM, accumulate energy, and return (state, reward, done).
+
+        action is an index into self.actions, or a BEMControlAction that moves each
+        control by at most one step of the action set. The second form is for baselines
+        that act on several controls per turn, like the paper's PID (Appendix B).
+        As in the paper, each action sets the rotor speed directly (no spin-up).
+        """
+        if isinstance(action, BEMControlAction):
+            if not self.action_set.allows(action):
+                raise ValueError(
+                    f"{action} is not a move of at most one '{self.action_set.name}' "
+                    "step per control"
+                )
+            control = action
+        else:
+            if not 0 <= action < self.action_size:
+                raise ValueError(f"Action must be in [0, {self.action_size - 1}]")
+            control = self.actions[action]
         wind = self.wind_profile[self._index]
-        control = self.ACTIONS[action]
         spec = self.spec
         aerodynamic = self._apply_if_allowed(control, wind)
         forbidden = aerodynamic is None
         if forbidden:
             # Revoke the action: keep the current controls and simulate the step with them.
             aerodynamic = self._aerodynamics(
-                wind, self._yaw_heading_deg, self._pitch_deg
+                wind, self._rotor_speed_rad_s, self._yaw_heading_deg, self._pitch_deg
             )
-        generator_torque = self._clip(
-            aerodynamic.torque_nm
-            + spec.generator_gain_nm_per_rad_s
-            * (self._rotor_speed_rad_s - self._rotor_speed_target_rad_s),
-            0.0,
-            spec.rated_power_w / spec.max_rotor_speed_rad_s,
-        )
-        acceleration = (
-            aerodynamic.torque_nm - generator_torque
-        ) / spec.rotor_inertia_kg_m2
-        self._rotor_speed_rad_s = self._clip(
-            self._rotor_speed_rad_s + acceleration * spec.time_step_s,
-            spec.min_rotor_speed_rad_s,
-            spec.max_rotor_speed_rad_s,
-        )
-        self._last_power_w = min(
-            max(generator_torque * self._rotor_speed_rad_s * 0.94, 0.0),
-            spec.rated_power_w,
-        )
+        # Electrical output: 94 % generator efficiency, capped at rated power.
+        self._last_power_w = min(aerodynamic.power_w * 0.94, spec.rated_power_w)
         self._episode_energy_j += self._last_power_w * spec.time_step_s
         self._last_power_coefficient = power_coefficient(
             spec, aerodynamic.power_w, wind.speed_m_s
@@ -559,7 +620,7 @@ class BEMWindEnvironment:
     ) -> BEMResult | None:
         # Commit the action and return its BEM loads, or None if it would leave the set S.
         spec = self.spec
-        target = self._rotor_speed_target_rad_s + control.rotor_speed_delta_rad_s
+        rotor_speed = self._rotor_speed_rad_s + control.rotor_speed_delta_rad_s
         # Yaw heading is unbounded so it can follow continuous (unwrapped) wind
         # directions; only the misalignment is limited, by max_yaw_error_deg.
         yaw_heading = self._yaw_heading_deg + control.yaw_delta_deg
@@ -567,7 +628,9 @@ class BEMWindEnvironment:
         tolerance = 1e-9
         # Actuator limits: the current state always satisfies them.
         if (
-            self._excess(target, spec.min_rotor_speed_rad_s, spec.max_rotor_speed_rad_s)
+            self._excess(
+                rotor_speed, spec.min_rotor_speed_rad_s, spec.max_rotor_speed_rad_s
+            )
             > tolerance
             or self._excess(pitch, 0.0, spec.max_pitch_deg) > tolerance
         ):
@@ -577,9 +640,9 @@ class BEMWindEnvironment:
         tsr_bounds = self.TIP_SPEED_RATIO_BOUNDS
         yaw_limit = spec.max_yaw_error_deg
         if self._excess(
-            self._tip_speed_ratio(target, wind), *tsr_bounds
+            self._tip_speed_ratio(rotor_speed, wind), *tsr_bounds
         ) > self._excess(
-            self._tip_speed_ratio(self._rotor_speed_target_rad_s, wind), *tsr_bounds
+            self._tip_speed_ratio(self._rotor_speed_rad_s, wind), *tsr_bounds
         ) + tolerance:
             return None
         if self._excess(
@@ -588,24 +651,30 @@ class BEMWindEnvironment:
             self._yaw_error(wind, self._yaw_heading_deg), -yaw_limit, yaw_limit
         ) + tolerance:
             return None
-        aerodynamic = self._aerodynamics(wind, yaw_heading, pitch)
+        aerodynamic = self._aerodynamics(wind, rotor_speed, yaw_heading, pitch)
         excess = self._angle_of_attack_excess(aerodynamic)
         if excess > tolerance:
-            current = self._aerodynamics(wind, self._yaw_heading_deg, self._pitch_deg)
+            current = self._aerodynamics(
+                wind, self._rotor_speed_rad_s, self._yaw_heading_deg, self._pitch_deg
+            )
             if excess > self._angle_of_attack_excess(current) + tolerance:
                 return None
-        self._rotor_speed_target_rad_s = target
+        self._rotor_speed_rad_s = rotor_speed
         self._yaw_heading_deg = yaw_heading
         self._pitch_deg = pitch
         return aerodynamic
 
     def _aerodynamics(
-        self, wind: WindCondition, yaw_heading_deg: float, pitch_deg: float
+        self,
+        wind: WindCondition,
+        rotor_speed_rad_s: float,
+        yaw_heading_deg: float,
+        pitch_deg: float,
     ) -> BEMResult:
-        # Evaluate BEM loads at the current rotor speed for a candidate yaw and pitch.
+        # Evaluate BEM loads for a candidate rotor speed, yaw, and pitch.
         return self.model.calculate(
             wind.speed_m_s,
-            self._rotor_speed_rad_s,
+            rotor_speed_rad_s,
             pitch_deg,
             self._yaw_error(wind, yaw_heading_deg),
         )
@@ -621,7 +690,7 @@ class BEMWindEnvironment:
         )
 
     def _tip_speed_ratio(self, rotor_speed_rad_s: float, wind: WindCondition) -> float:
-        # Tip-speed ratio of a rotor-speed setpoint; undefined (treated as allowed) in calm air.
+        # Tip-speed ratio of a rotor speed; undefined (treated as allowed) in calm air.
         if wind.speed_m_s <= 1e-6:
             return sum(self.TIP_SPEED_RATIO_BOUNDS) / 2.0
         return rotor_speed_rad_s * self.spec.rotor_radius_m / wind.speed_m_s
@@ -636,7 +705,7 @@ class BEMWindEnvironment:
         return max(lower - value, value - upper, 0.0)
 
     def _observation(self, wind: WindCondition) -> list[float]:
-        # Normalize wind, yaw, rotor, pitch, setpoint, and recent generation state.
+        # Normalize wind, yaw, rotor speed, pitch, heading, and recent generation state.
         yaw_error = self._wrap_degrees(wind.direction_error_deg - self._yaw_heading_deg)
         return [
             wind.speed_m_s / self.spec.rated_wind_speed_m_s,
@@ -645,7 +714,9 @@ class BEMWindEnvironment:
             self._rotor_speed_rad_s / self.spec.max_rotor_speed_rad_s,
             self._pitch_deg / self.spec.max_pitch_deg,
             self._wrap_degrees(self._yaw_heading_deg) / 180.0,
-            self._rotor_speed_target_rad_s / self.spec.max_rotor_speed_rad_s,
+            # Formerly the rotor-speed setpoint; equal to rotor speed now that actions
+            # set it directly. Kept so the network input size stays 9.
+            self._rotor_speed_rad_s / self.spec.max_rotor_speed_rad_s,
             self._last_power_w / self.spec.rated_power_w,
             self._wrap_degrees(wind.direction_error_deg) / 180.0,
         ]

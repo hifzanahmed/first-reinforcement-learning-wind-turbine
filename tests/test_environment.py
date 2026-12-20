@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from turbine_rl.bem import (
+    ACTION_SETS,
     BEMControlAction,
     BEMWindEnvironment,
     TurbineSpec,
@@ -155,12 +156,16 @@ class CsvWindEnvironmentTests(unittest.TestCase):
 
 
 class BEMRewardTests(unittest.TestCase):
-    """Reward of Soler et al. (2024), Sec. 2.2.3, on the BEM environment."""
+    """Reward of Soler et al. (2024), Sec. 2.2.3, on the BEM environment.
+
+    These tests use the 27 joint actions, whose 0.1 rad/s and 5 deg steps the expected
+    values were worked out for; the action sets themselves are tested separately.
+    """
 
     @staticmethod
     def action(rotor_delta: float, yaw_delta: float, pitch_delta: float) -> int:
-        # Resolve a named control combination to the environment's action ID.
-        return BEMWindEnvironment.ACTIONS.index(
+        # Resolve a named control combination to its joint27 action ID.
+        return ACTION_SETS["joint27"].actions.index(
             BEMControlAction(rotor_delta, yaw_delta, pitch_delta)
         )
 
@@ -168,9 +173,11 @@ class BEMRewardTests(unittest.TestCase):
     def steady_environment(
         wind_speed: float, steps: int, spec: TurbineSpec = TurbineSpec()
     ) -> BEMWindEnvironment:
-        # Build an environment with constant, aligned wind.
+        # Build an environment with constant, aligned wind and the 27 joint actions.
         return BEMWindEnvironment(
-            wind_profile=[WindCondition(wind_speed, 0.0)] * steps, spec=spec
+            wind_profile=[WindCondition(wind_speed, 0.0)] * steps,
+            spec=spec,
+            action_set="joint27",
         )
 
     def test_normal_step_reward_is_cp_over_nominal_cp(self) -> None:
@@ -178,8 +185,9 @@ class BEMRewardTests(unittest.TestCase):
         environment = self.steady_environment(8.0, 5)
         environment.reset()
         spec = environment.spec
+        # The rotor starts at TSR 7 and the action raises it by 0.1 rad/s at once.
         aerodynamic = environment.model.calculate(
-            8.0, spec.min_rotor_speed_rad_s, 3.0, 0.0
+            8.0, 7.0 * 8.0 / spec.rotor_radius_m + 0.1, 3.0, 0.0
         )
         expected = (
             power_coefficient(spec, aerodynamic.power_w, 8.0)
@@ -194,12 +202,16 @@ class BEMRewardTests(unittest.TestCase):
         self.assertLess(reward, 1.0)
         self.assertGreater(environment.episode_energy_j, 0.0)
 
-    def test_forbidden_rotor_setpoint_is_revoked_and_penalized(self) -> None:
-        # Raising the setpoint past the rotor-speed limit costs -2 and changes no control.
-        environment = self.steady_environment(8.0, 10)
+    def test_forbidden_rotor_speed_is_revoked_and_penalized(self) -> None:
+        # Raising rotor speed past 25 rpm costs -2 and changes no control.
+        environment = self.steady_environment(8.0, 12)
         environment.reset()
+        spec = environment.spec
+        start = 7.0 * 8.0 / spec.rotor_radius_m
+        allowed = int((spec.max_rotor_speed_rad_s - start) / 0.1 + 1e-9)
+        self.assertEqual(allowed, 7)  # 1.87 -> 2.57 rad/s; 2.67 exceeds 2.62 (25 rpm).
         increase = self.action(0.1, 0.0, 0.0)
-        for _ in range(6):
+        for _ in range(allowed):
             previous, reward, _ = environment.step(increase)
             self.assertNotEqual(reward, BEMWindEnvironment.FORBIDDEN_ACTION_REWARD)
         energy_before = environment.episode_energy_j
@@ -208,31 +220,57 @@ class BEMRewardTests(unittest.TestCase):
 
         self.assertEqual(reward, -2.0)
         self.assertFalse(done)
-        # Controlled state (pitch, yaw heading, rotor-speed setpoint) is unchanged.
-        self.assertEqual(observation[4:7], previous[4:7])
+        # Controlled state (rotor speed, pitch, yaw heading) is unchanged.
+        self.assertEqual(observation[3:7], previous[3:7])
         # The time step still runs with the previous controls, so energy keeps accruing.
         self.assertGreater(environment.episode_energy_j, energy_before)
 
     def test_forbidden_tip_speed_ratio_is_revoked_and_penalized(self) -> None:
-        # Lowering the setpoint below TSR 3 is forbidden even though it is a legal speed.
-        environment = self.steady_environment(20.0, 10)
+        # Raising rotor speed above TSR 12 is forbidden even though it is a legal speed.
+        environment = self.steady_environment(4.0, 10)
         observation = environment.reset()
-        decrease = self.action(-0.1, 0.0, 0.0)
+        increase = self.action(0.1, 0.0, 0.0)
         rewards = []
-        for _ in range(6):
+        for _ in range(7):
             previous = observation
-            observation, reward, _ = environment.step(decrease)
+            observation, reward, _ = environment.step(increase)
             rewards.append(reward)
 
-        # Setpoint 2.5 -> 2.0 rad/s reaches TSR 3.0 at 20 m/s; the next step would cross it.
-        self.assertTrue(all(reward != -2.0 for reward in rewards[:5]))
-        self.assertEqual(rewards[5], -2.0)
-        self.assertEqual(observation[4:7], previous[4:7])
+        # At 4 m/s the rotor starts at TSR 7 (0.93 rad/s); six steps reach TSR 11.5,
+        # and the seventh would reach 12.25.
+        self.assertTrue(all(reward != -2.0 for reward in rewards[:6]))
+        self.assertEqual(rewards[6], -2.0)
+        self.assertEqual(observation[3:7], previous[3:7])
         self.assertAlmostEqual(
-            observation[6] * environment.spec.max_rotor_speed_rad_s
-            * environment.spec.rotor_radius_m / 20.0,
-            3.0,
+            observation[3] * environment.spec.max_rotor_speed_rad_s
+            * environment.spec.rotor_radius_m / 4.0,
+            11.5,
         )
+
+    def test_rotor_starts_at_working_speed_inside_6_to_25_rpm(self) -> None:
+        # TSR 7 in the first wind, clipped into the paper's 6-25 rpm range.
+        rpm = 60.0 / (2.0 * math.pi)
+        for wind_speed, expected_rpm in ((8.0, 7.0 * 8.0 / 30.0 * rpm), (2.0, 6.0), (13.0, 25.0)):
+            with self.subTest(wind_speed=wind_speed):
+                environment = self.steady_environment(wind_speed, 3)
+                observation = environment.reset()
+                spec = environment.spec
+                self.assertAlmostEqual(
+                    observation[3] * spec.max_rotor_speed_rad_s * rpm, expected_rpm
+                )
+
+    def test_rotor_speed_changes_immediately_and_holds(self) -> None:
+        # One action moves rotor speed by 0.1 rad/s at once; holding keeps it fixed.
+        environment = self.steady_environment(8.0, 6)
+        observation = environment.reset()
+        maximum = environment.spec.max_rotor_speed_rad_s
+        start = observation[3] * maximum
+
+        observation, _, _ = environment.step(self.action(0.1, 0.0, 0.0))
+        self.assertAlmostEqual(observation[3] * maximum, start + 0.1)
+        for _ in range(4):
+            observation, _, _ = environment.step(self.action(0.0, 0.0, 0.0))
+        self.assertAlmostEqual(observation[3] * maximum, start + 0.1)
 
     def test_bonus_after_twenty_consecutive_high_efficiency_steps(self) -> None:
         # Holding Cp/Cp_nom >= 97.5 % for 20 steps in a row pays +5 once, then restarts.

@@ -9,7 +9,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Sequence
 
-from turbine_rl.bem import BEMWindEnvironment, TurbineSpec, WindCondition
+from turbine_rl.bem import (
+    ACTION_SETS,
+    DEFAULT_ACTION_SET,
+    BEMWindEnvironment,
+    TurbineSpec,
+    WindCondition,
+)
 from turbine_rl.benchmarks import DiscretePolicy
 
 DATA_DIRECTORY = Path(__file__).resolve().parent.parent / "data"
@@ -18,10 +24,11 @@ REAL_WIND_CSV = DATA_DIRECTORY / "m2_apr2025.csv"
 # Five days, like the paper's 10-14 July 2023 window.
 REAL_WIND_START_DATE = date(2025, 4, 10)
 REAL_WIND_DAYS = 5
-# Most the real wind may change per time step, matched to one agent action: a yaw
-# action turns 5 degrees, and speed changes by at most 1 m/s.
+# Most the real wind may change per time step, so one agent action can keep up: speed
+# by 1 m/s, and direction by one yaw step of the action set in use (1 deg for the
+# paper's 7 actions, 5 deg for the 27 joint actions), as in the paper, Sec. 2.2.6.
 REAL_WIND_MAX_SPEED_STEP_M_S = 1.0
-REAL_WIND_MAX_DIRECTION_STEP_DEG = 5.0
+REAL_WIND_MAX_DIRECTION_STEP_DEG = ACTION_SETS[DEFAULT_ACTION_SET].yaw_step_deg
 # Narrow and wide winds complete one sinusoidal period over this many steps (Fig. 5).
 SINUSOIDAL_WIND_STEPS = 5000
 
@@ -38,13 +45,16 @@ class SteadyWindEnvironment(BEMWindEnvironment):
         spec: TurbineSpec = TurbineSpec(),
         seed: int = 7,
         max_steps: int = MAX_STEPS,
+        action_set: str = DEFAULT_ACTION_SET,
     ) -> None:
         # Draw a fresh wind per reset from a seeded generator for repeatable training.
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
         self._wind_rng = random.Random(seed)
         self.max_steps = max_steps
-        super().__init__(wind_profile=self._steady_profile(), spec=spec)
+        super().__init__(
+            wind_profile=self._steady_profile(), spec=spec, action_set=action_set
+        )
 
     def reset(self) -> list[float]:
         # Start a new episode under a newly drawn steady wind.
@@ -53,6 +63,11 @@ class SteadyWindEnvironment(BEMWindEnvironment):
 
     def step(self, action: int) -> tuple[list[float], float, bool]:
         # The +5 reward means the agent has won: Cp >= 97.5 % of Cp_nom for 20 steps.
+        # A win ends the episode only to save training time: the turbine would keep
+        # running at its optimum, so, like the 150-step limit, it is not terminal
+        # (last_step_terminal stays False) and learners still count the future reward
+        # after it. Otherwise winning (+5, then nothing) would be worth less than
+        # staying just below 97.5 % (about 19 with discount 0.95).
         observation, reward, done = super().step(action)
         return observation, reward, done or reward == self.SUSTAINED_EFFICIENCY_REWARD
 
@@ -176,19 +191,26 @@ def make_evaluation_environments(
     real_wind_csv: Path = REAL_WIND_CSV,
     real_start_date: date | None = REAL_WIND_START_DATE,
     real_days: int = REAL_WIND_DAYS,
+    action_set: str = DEFAULT_ACTION_SET,
 ) -> dict[str, BEMWindEnvironment]:
-    # Build the narrow, wide, and real validation environments of Sec. 2.2.6.
+    # Build the narrow, wide, and real validation environments of Sec. 2.2.6. The real
+    # wind's direction may change by at most one yaw step of the chosen action set.
+    if action_set not in ACTION_SETS:
+        raise ValueError(f"Unknown action set '{action_set}'")
+    real_wind = load_real_wind(
+        real_wind_csv,
+        real_start_date,
+        real_days,
+        max_direction_step_deg=ACTION_SETS[action_set].yaw_step_deg,
+    )
     return {
         "narrow": BEMWindEnvironment(
-            wind_profile=narrow_wind(sinusoidal_steps, seed), spec=spec
+            wind_profile=narrow_wind(sinusoidal_steps, seed), spec=spec, action_set=action_set
         ),
         "wide": BEMWindEnvironment(
-            wind_profile=wide_wind(sinusoidal_steps, seed + 1), spec=spec
+            wind_profile=wide_wind(sinusoidal_steps, seed + 1), spec=spec, action_set=action_set
         ),
-        "real": BEMWindEnvironment(
-            wind_profile=load_real_wind(real_wind_csv, real_start_date, real_days),
-            spec=spec,
-        ),
+        "real": BEMWindEnvironment(wind_profile=real_wind, spec=spec, action_set=action_set),
     }
 
 

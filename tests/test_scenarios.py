@@ -5,8 +5,10 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from turbine_rl.bem import BEMWindEnvironment, WindCondition
+from turbine_rl.agent import DoubleDQNAgent
+from turbine_rl.bem import HOLD, BEMWindEnvironment, WindCondition
 from turbine_rl.benchmarks import NominalOptimumPolicy, UncontrolledPolicy
+from turbine_rl.training import train
 from turbine_rl.scenarios import (
     SteadyWindEnvironment,
     ccf,
@@ -69,6 +71,77 @@ class SteadyWindEnvironmentTests(unittest.TestCase):
         self.assertGreater(max(directions), 25.0)
 
 
+class WinIsNotTerminalTests(unittest.TestCase):
+    """Fix 3: a win ends the episode, but the learner still values what follows."""
+
+    @staticmethod
+    def run_episode(wind: WindCondition, policy_type) -> tuple[SteadyWindEnvironment, list]:
+        # Play one training episode under a chosen steady wind.
+        environment = SteadyWindEnvironment(seed=1)
+        environment._steady_profile = lambda: (wind,) * environment.max_steps
+        policy = policy_type(environment)
+        state = environment.reset()
+        steps = []
+        done = False
+        while not done:
+            state, reward, done = environment.step(policy.select_action(state))
+            steps.append((reward, done, environment.last_step_terminal))
+        return environment, steps
+
+    def test_a_win_ends_the_episode_but_is_not_terminal(self) -> None:
+        # The optimum policy wins in 8 m/s wind well before the 150-step limit.
+        _, steps = self.run_episode(WindCondition(8.0, 10.0), NominalOptimumPolicy)
+        self.assertLess(len(steps), 150)
+        self.assertEqual(steps[-1], (5.0, True, False))
+        self.assertTrue(all(not terminal for _, _, terminal in steps))
+
+    def test_the_time_limit_ends_the_episode_but_is_not_terminal(self) -> None:
+        # Fix 2: holding never wins in misaligned 13 m/s wind, so the 150-step limit
+        # ends the episode, yet the turbine would keep running, so it is not terminal.
+        _, steps = self.run_episode(WindCondition(13.0, 25.0), UncontrolledPolicy)
+        self.assertEqual(len(steps), 150)
+        self.assertNotEqual(steps[-1][0], 5.0)
+        self.assertEqual(steps[-1][1:], (True, False))
+
+    def test_end_of_a_wind_record_is_not_terminal(self) -> None:
+        # Running out of wind data stops an episode without ending the task.
+        environment = BEMWindEnvironment(wind_profile=[WindCondition(8.0, 0.0)] * 3)
+        environment.reset()
+        hold = environment.actions.index(HOLD)
+        dones = [environment.step(hold)[2] for _ in range(3)]
+        self.assertEqual(dones, [False, False, True])
+        self.assertFalse(environment.last_step_terminal)
+
+    def test_training_stores_a_win_as_non_terminal(self) -> None:
+        # train() passes last_step_terminal, not the episode-over flag, to the agent.
+        class OneStepWin:
+            observation_size = 2
+            action_size = 3
+            last_step_terminal = False
+
+            def reset(self) -> list[float]:
+                return [0.0, 0.0]
+
+            def step(self, action: int) -> tuple[list[float], float, bool]:
+                return [0.1, 0.0], 5.0, True
+
+        class OneStepEnd:
+            # No last_step_terminal attribute: training falls back to the done flag.
+            observation_size = 2
+            action_size = 3
+
+            def reset(self) -> list[float]:
+                return [0.0, 0.0]
+
+            def step(self, action: int) -> tuple[list[float], float, bool]:
+                return [0.1, 0.0], 1.0, True
+
+        for environment, expected in ((OneStepWin(), False), (OneStepEnd(), True)):
+            agent = DoubleDQNAgent(2, 3, batch_size=64)
+            train(environment, agent, episodes=1)
+            self.assertEqual(agent.replay_buffer._items[0].done, expected)
+
+
 class EvaluationWindTests(unittest.TestCase):
     def assert_spans(
         self, values: list[float], lower: float, upper: float
@@ -121,13 +194,20 @@ class EvaluationWindTests(unittest.TestCase):
                     ]
                 )
                 writer.writerows((day, "00:00", speed, way) for day, speed, way in rows)
-            wind = load_real_wind(path, start_date=date(2025, 4, 10), days=2)
+            wind = load_real_wind(
+                path, start_date=date(2025, 4, 10), days=2, max_direction_step_deg=5.0
+            )
+            paper_wind = load_real_wind(path, start_date=date(2025, 4, 10), days=2)
 
         self.assertEqual(
             [item.speed_m_s for item in wind], [5.0, 6.0, 7.0, 8.0, 8.0]
         )
         self.assertEqual(
             [item.direction_error_deg for item in wind], [0.0, 5.0, 10.0, 15.0, 20.0]
+        )
+        # By default direction follows the paper's 1-degree yaw step.
+        self.assertEqual(
+            [item.direction_error_deg for item in paper_wind], [0.0, 1.0, 2.0, 3.0, 4.0]
         )
 
 
@@ -143,11 +223,10 @@ class ControlCapacityFactorTests(unittest.TestCase):
                 self.assertLessEqual(value, 100.0)
 
     def test_nominal_optimum_policy_ccf_is_near_100_on_steady_wind(self) -> None:
-        # Steering to Cp_nom's TSR and pitch with zero yaw error approaches 100 %.
-        # The rotor starts at its minimum speed, and the ~70-step spin-up is averaged
-        # in, so the episode is long enough for it to matter little.
+        # Steering to Cp_nom's TSR and pitch with zero yaw error approaches 100 %,
+        # even within one 150-step training-length episode.
         environment = BEMWindEnvironment(
-            wind_profile=[WindCondition(8.0, 10.0)] * 3000
+            wind_profile=[WindCondition(8.0, 10.0)] * 150
         )
         value = ccf(environment, NominalOptimumPolicy(environment))
 

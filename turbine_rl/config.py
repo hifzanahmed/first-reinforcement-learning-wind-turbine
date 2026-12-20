@@ -1,6 +1,6 @@
 """Default paths and run settings for the DDQN application."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -66,13 +66,21 @@ HYPERPARAMETER_SETS = {
     ),
 }
 
+# The paper's optimized set with a weaker L2 penalty, 0.0001 instead of 0.00859. The
+# paper tuned 0.00859 for its own network (action as input, one output); on this repo's
+# network (one output per action) it shrinks the weights until every action looks the
+# same, and the agent always picks one action. With 0.0001 the agent uses all its
+# actions and beats PID (see the fix-5 comparison). Every other value is Table 1's.
+HYPERPARAMETER_SETS["adjusted"] = replace(HYPERPARAMETER_SETS["paper"], l2_strength=0.0001)
+
 
 @dataclass(frozen=True)
 class TrainingConfig:
     """Default paths and the choice of hyperparameter set."""
 
     csv_path: Path = Path(__file__).resolve().parent.parent / "data" / "Input.csv"
-    hyperparameter_set: str = "paper"  # A key of HYPERPARAMETER_SETS
+    hyperparameter_set: str = "adjusted"  # A key of HYPERPARAMETER_SETS
+    action_set: str = "paper7"  # "paper7" (Soler et al., 7 actions) or "joint27"
     seed: int = 7
     # Set a path to save the trained agent; use that same path as load_path later.
     checkpoint_path: Path | None = None

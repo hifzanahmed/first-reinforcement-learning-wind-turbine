@@ -24,7 +24,10 @@ class Environment(Protocol):
     # Reset an episode and return its initial state vector.
     def reset(self) -> list[float]: ...
 
-    # Apply one action and return next state, scalar reward, and terminal flag.
+    # Apply one action and return next state, scalar reward, and episode-over flag.
+    # An environment may also set last_step_terminal = False when an episode stops
+    # but future reward would still follow (a time limit or the end of the data);
+    # the learner then keeps bootstrapping. Without it, done is treated as terminal.
     def step(self, action: int) -> tuple[list[float], float, bool]: ...
 
 

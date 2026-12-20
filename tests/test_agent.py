@@ -96,10 +96,19 @@ class HyperparameterSetTests(unittest.TestCase):
         # Copy weights so later updates do not change them.
         return [parameter.detach().clone() for parameter in network.parameters()]
 
-    def test_paper_set_is_the_default_and_matches_table_1(self) -> None:
-        # Pin every value taken from the paper.
+    def test_adjusted_set_is_the_default_and_differs_from_the_paper_only_in_l2(self) -> None:
+        # Fix 5: the default is Table 1 with L2 0.0001 instead of 0.00859.
         settings = _resolve_hyperparameters(_parse_args([]))
-        self.assertEqual(CONFIG.hyperparameter_set, "paper")
+        self.assertEqual(CONFIG.hyperparameter_set, "adjusted")
+        self.assertEqual(settings, HYPERPARAMETER_SETS["adjusted"])
+        self.assertEqual(settings.l2_strength, 0.0001)
+        self.assertEqual(
+            replace(settings, l2_strength=0.00859), HYPERPARAMETER_SETS["paper"]
+        )
+
+    def test_paper_set_matches_table_1(self) -> None:
+        # Pin every value taken from the paper; still available with --hyperparameters paper.
+        settings = _resolve_hyperparameters(_parse_args(["--hyperparameters", "paper"]))
         self.assertEqual(settings, HYPERPARAMETER_SETS["paper"])
         self.assertEqual(settings.hidden_sizes, (256, 128, 64))
         self.assertEqual((settings.loss, settings.l2_strength), ("mse", 0.00859))

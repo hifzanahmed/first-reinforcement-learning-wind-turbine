@@ -14,6 +14,7 @@ import torch
 
 from turbine_rl.agent import DoubleDQNAgent
 from turbine_rl.bem import annual_energy_mwh
+from turbine_rl.bem import ACTION_SETS
 from turbine_rl.benchmarks import (
     DiscretePolicy,
     PIDController,
@@ -84,7 +85,20 @@ def _parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
         "--hyperparameters",
         choices=tuple(HYPERPARAMETER_SETS),
         default=CONFIG.hyperparameter_set,
-        help="Learning settings: Soler et al.'s optimized set or this project's old ones",
+        help=(
+            "Learning settings: 'adjusted' (default) is Soler et al.'s optimized set "
+            "with L2 0.0001; 'paper' is that set exactly (L2 0.00859); 'legacy' is "
+            "this project's old settings"
+        ),
+    )
+    parser.add_argument(
+        "--actions",
+        choices=tuple(ACTION_SETS),
+        default=CONFIG.action_set,
+        help=(
+            "paper7: the paper's 7 actions (one control by 1 deg / 1 rpm, or none); "
+            "joint27: 27 joint actions (rotor 0.1 rad/s, yaw 5 deg, pitch 1 deg)"
+        ),
     )
     parser.add_argument(
         "--episodes", type=int, help="Override the set's number of episodes"
@@ -169,7 +183,7 @@ def main(arguments: Sequence[str] | None = None) -> None:
 
     # Training: random steady winds for BEM (Sec. 2.2.5), or the whole legacy CSV.
     training_environment = (
-        SteadyWindEnvironment(seed=args.seed)
+        SteadyWindEnvironment(seed=args.seed, action_set=args.actions)
         if args.environment == "bem"
         else CsvWindEnvironment(args.csv)
     )
@@ -212,12 +226,15 @@ def main(arguments: Sequence[str] | None = None) -> None:
         real_wind_csv=args.wind_csv,
         real_start_date=args.real_start_date,
         real_days=args.real_days,
+        action_set=args.actions,
     )
     # All environments share one turbine spec, so each policy is built once.
     reference = environments["narrow"]
     policies: dict[str, DiscretePolicy] = {"DDQN": agent}
     if args.compare_baselines:
-        value_iteration = ValueIterationController(SteadyWindEnvironment(seed=args.seed))
+        value_iteration = ValueIterationController(
+            SteadyWindEnvironment(seed=args.seed, action_set=args.actions)
+        )
         value_iteration.fit(sample_steps=args.vi_sample_steps, seed=args.seed)
         policies["Value iteration"] = value_iteration
         policies["PID"] = PIDController(reference)

@@ -46,12 +46,14 @@ class BEMEnvironmentTests(unittest.TestCase):
     def test_wind_csv_drives_controls_and_energy_accounting(self) -> None:
         # Load the second sample input, apply a paper-like actuator action, and measure energy.
         wind_path = ROOT / "data" / "TurbulentWind.csv"
-        environment = BEMWindEnvironment(wind_csv_path=wind_path, end_index=8)
+        environment = BEMWindEnvironment(
+            wind_csv_path=wind_path, end_index=8, action_set="joint27"
+        )
         state = environment.reset()
-        action = environment.ACTIONS.index(
+        action = environment.actions.index(
             next(
                 item
-                for item in environment.ACTIONS
+                for item in environment.actions
                 if item.rotor_speed_delta_rad_s == 0.1
                 and item.yaw_delta_deg == 5.0
                 and item.pitch_delta_deg == 1.0
